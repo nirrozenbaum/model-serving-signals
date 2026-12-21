@@ -112,6 +112,10 @@ test-e2e: kind ## Run Dynamo mocker end-to-end tests in kind.
 test-e2e-gpu: ## Run optional real-engine validation in an existing GPU cluster.
 	./hack/test-e2e-gpu.sh
 
+.PHONY: test-model-server-conformance
+test-model-server-conformance: kind ## Run the model-server conformance tests against the Dynamo mocker in kind.
+	PATH="$(LOCALBIN):$$PATH" ./hack/test-model-server-conformance.sh
+
 ##@ Grafana
 
 .PHONY: jsonnet

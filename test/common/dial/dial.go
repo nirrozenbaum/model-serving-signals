@@ -14,7 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package e2e
+// Package dial reaches container ports of a Pod through the API server, for the tests.
+package dial
 
 // Adapted from k8s.io/kubernetes/test/e2e/framework/pod/dial.go: an HTTP
 // transport that reaches container ports through the API server's
@@ -43,10 +44,10 @@ import (
 	"k8s.io/streaming/pkg/httpstream"
 )
 
-// newPodTransport returns a transport that port-forwards every connection.
+// NewPodTransport returns a transport that port-forwards every connection.
 // URLs must use <namespace>.<pod>:<port> as the host, e.g.
 // http://default.mss-e2e:8000/v1/models.
-func newPodTransport(client kubernetes.Interface, config *rest.Config) *http.Transport {
+func NewPodTransport(client kubernetes.Interface, config *rest.Config) *http.Transport {
 	// Copy the config once: dialing fills in serializer fields, and connections
 	// are dialed concurrently.
 	config = rest.CopyConfig(config)

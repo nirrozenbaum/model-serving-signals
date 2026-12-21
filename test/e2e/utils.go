@@ -35,6 +35,8 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+
+	"sigs.k8s.io/model-serving-signals/test/common/dial"
 )
 
 const (
@@ -304,16 +306,16 @@ func (c *cluster) dumpPod(ctx context.Context, t *testing.T, name string) {
 
 // endpointPorts groups the three container ports the e2e test reaches.
 type endpointPorts struct {
-	inference     int32
-	engineMetrics int32
-	exporter      int32
+	inference     int
+	engineMetrics int
+	exporter      int
 }
 
 // endpoints addresses one pod's container ports through the API server's
 // port-forward, so no local ports are opened.
 type endpoints struct {
 	client *http.Client
-	host   string // <namespace>.<pod>, resolved by newPodTransport
+	host   string // <namespace>.<pod>, resolved by dial.NewPodTransport
 	ports  endpointPorts
 }
 
@@ -333,7 +335,7 @@ func (c *cluster) endpoints(t *testing.T, pod string) endpoints {
 // endpointsWithPorts is like endpoints but lets the caller override the ports.
 func (c *cluster) endpointsWithPorts(t *testing.T, pod string, ports endpointPorts) endpoints {
 	t.Helper()
-	transport := newPodTransport(c.client, c.config)
+	transport := dial.NewPodTransport(c.client, c.config)
 	t.Cleanup(transport.CloseIdleConnections)
 	return endpoints{
 		client: &http.Client{Transport: transport, Timeout: requestTimeout},
@@ -342,7 +344,7 @@ func (c *cluster) endpointsWithPorts(t *testing.T, pod string, ports endpointPor
 	}
 }
 
-func (e endpoints) url(port int32, path string) string {
+func (e endpoints) url(port int, path string) string {
 	return fmt.Sprintf("http://%s:%d%s", e.host, port, path)
 }
 

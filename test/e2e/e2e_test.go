@@ -55,6 +55,7 @@ import (
 	"sigs.k8s.io/model-serving-signals/pkg/contract"
 	"sigs.k8s.io/model-serving-signals/pkg/profile"
 	"sigs.k8s.io/model-serving-signals/pkg/translator"
+	"sigs.k8s.io/model-serving-signals/test/common/inference"
 )
 
 const (
@@ -120,7 +121,7 @@ func TestRealEngine(t *testing.T) {
 }
 
 // envPort reads a TCP port from the environment, falling back to the default.
-func envPort(t *testing.T, name string, fallback int32) int32 {
+func envPort(t *testing.T, name string, fallback int) int {
 	t.Helper()
 	value := os.Getenv(name)
 	if value == "" {
@@ -130,7 +131,7 @@ func envPort(t *testing.T, name string, fallback int32) int32 {
 	if err != nil || port < 1 || port > 65535 {
 		t.Fatalf("invalid %s %q: must be a TCP port", name, value)
 	}
-	return int32(port)
+	return port
 }
 
 // checkExporter proves the full scrape -> map -> emit path: for every signal
@@ -143,11 +144,11 @@ func checkExporter(t *testing.T, prof *profile.Profile, ep endpoints, model stri
 	}
 	engineScraper := translator.NewHTTPScraperWithClient(ep.client, ep.host, int(ep.ports.engineMetrics), metricsPath)
 	exporterScraper := translator.NewHTTPScraperWithClient(ep.client, ep.host, int(ep.ports.exporter), metricsPath)
-	completionsURL := ep.inferenceURL("/v1/completions")
+	inferenceClient := inference.NewClient(ep.client, ep.host, int(ep.ports.inference), model)
 
 	// Phase 1: let a batch of requests complete so histograms are populated.
 	for i := 0; i < warmupCount; i++ {
-		if err := infer(t.Context(), ep.client, completionsURL, model, 16); err != nil {
+		if err := inferenceClient.Complete(t.Context(), 16); err != nil {
 			t.Fatalf("warmup inference request: %v", err)
 		}
 	}
@@ -161,7 +162,7 @@ func checkExporter(t *testing.T, prof *profile.Profile, ep endpoints, model stri
 	go func() {
 		defer wg.Done()
 		// The mocker's slowed decode keeps this request running long enough to observe.
-		_ = infer(inflightCtx, ep.client, completionsURL, model, 256)
+		_ = inferenceClient.Complete(inflightCtx, 256)
 	}()
 
 	const runningSignal = "gen_ai.server.request.running"
@@ -270,29 +271,6 @@ func matchesAll(matchers []*labels.Matcher, ls map[string]string) bool {
 		}
 	}
 	return true
-}
-
-// infer sends a single completion request to the frontend.
-func infer(ctx context.Context, client *http.Client, completionsURL, model string, maxTokens int) error {
-	body, _ := json.Marshal(map[string]any{
-		"model":      model,
-		"prompt":     "hello",
-		"max_tokens": maxTokens,
-	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, completionsURL, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("unexpected status %s from %s", resp.Status, completionsURL)
-	}
-	return nil
 }
 
 const (
