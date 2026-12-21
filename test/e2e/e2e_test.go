@@ -17,7 +17,7 @@ limitations under the License.
 // Package e2e verifies the metrics exporter end to end against simulated
 // inference engines. hack/test-e2e.sh creates a kind cluster and loads the
 // images; this test does the rest. For each engine in E2E_ENGINES it deploys the
-// Dynamo mocker + exporter pod, reaches it through the API server's port-forward,
+// Dynamo mocker + exporter pod, reaches it with curl from a client pod,
 // drives inference load, and checks every contract signal against the native
 // metric that feeds it.
 //

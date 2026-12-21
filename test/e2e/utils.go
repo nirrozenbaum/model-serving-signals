@@ -17,12 +17,14 @@ limitations under the License.
 package e2e
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -33,8 +35,11 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/client-go/tools/remotecommand"
+	"sigs.k8s.io/yaml"
 )
 
 const (
@@ -48,8 +53,8 @@ const (
 	pollInterval     = 2 * time.Second
 	logTailLines     = 50
 
-	// requestTimeout bounds every HTTP request to the pod. Port-forward streams
-	// do not support deadlines, so this is what stops a hung request.
+	// requestTimeout bounds every HTTP request to the pod, both in the test and
+	// as curl's --max-time in the client pod.
 	requestTimeout = 2 * time.Minute
 )
 
@@ -63,6 +68,11 @@ const (
 
 const (
 	podName = "mss-e2e"
+
+	// The client pod sends the test's HTTP requests from inside the cluster.
+	// The name is both the pod and the container name in the manifest.
+	clientManifest = "../testdata/client.yaml"
+	clientPodName  = "curl"
 
 	inferencePort     = 8000
 	engineMetricsPort = 8081
@@ -180,6 +190,21 @@ func mockerPod(t *testing.T, engine string) *corev1.Pod {
 	}
 }
 
+// clientPod loads the idle curl pod; the test execs curl in it to reach the
+// workload over the cluster network.
+func clientPod(t *testing.T) *corev1.Pod {
+	t.Helper()
+	manifest, err := os.ReadFile(clientManifest)
+	if err != nil {
+		t.Fatalf("read client manifest: %v", err)
+	}
+	pod := &corev1.Pod{}
+	if err := yaml.UnmarshalStrict(manifest, pod); err != nil {
+		t.Fatalf("parse client manifest %s: %v", clientManifest, err)
+	}
+	return pod
+}
+
 func envOr(name, fallback string) string {
 	if v := os.Getenv(name); v != "" {
 		return v
@@ -196,6 +221,7 @@ type cluster struct {
 
 // newCluster connects to the context in E2E_KUBE_CONTEXT, and skips the test
 // when it is unset so a plain `go test ./...` never touches a real cluster.
+// It also deploys the client pod, which lives until the test ends.
 func newCluster(t *testing.T) *cluster {
 	t.Helper()
 	kubeContext := os.Getenv("E2E_KUBE_CONTEXT")
@@ -213,11 +239,13 @@ func newCluster(t *testing.T) *cluster {
 	if err != nil {
 		t.Fatalf("create Kubernetes client: %v", err)
 	}
-	return &cluster{
+	c := &cluster{
 		config:    config,
 		client:    client,
 		namespace: envOr("E2E_GPU_NAMESPACE", defaultNamespace),
 	}
+	c.deploy(t, clientPod(t))
+	return c
 }
 
 // deploy creates the pod, waits until it is ready, and registers a cleanup
@@ -309,11 +337,11 @@ type endpointPorts struct {
 	exporter      int32
 }
 
-// endpoints addresses one pod's container ports through the API server's
-// port-forward, so no local ports are opened.
+// endpoints addresses one pod's container ports by pod IP, reached from the
+// client pod.
 type endpoints struct {
 	client *http.Client
-	host   string // <namespace>.<pod>, resolved by newPodTransport
+	host   string // pod IP
 	ports  endpointPorts
 }
 
@@ -324,8 +352,7 @@ var mockerPorts = endpointPorts{
 	exporter:      9464,
 }
 
-// endpoints returns the HTTP endpoints of the named pod. Idle port-forward
-// connections are closed when the test ends, before the pod is reused.
+// endpoints returns the HTTP endpoints of the named pod.
 func (c *cluster) endpoints(t *testing.T, pod string) endpoints {
 	return c.endpointsWithPorts(t, pod, mockerPorts)
 }
@@ -333,13 +360,90 @@ func (c *cluster) endpoints(t *testing.T, pod string) endpoints {
 // endpointsWithPorts is like endpoints but lets the caller override the ports.
 func (c *cluster) endpointsWithPorts(t *testing.T, pod string, ports endpointPorts) endpoints {
 	t.Helper()
-	transport := newPodTransport(c.client, c.config)
-	t.Cleanup(transport.CloseIdleConnections)
+	current, err := c.client.CoreV1().Pods(c.namespace).Get(t.Context(), pod, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get pod %s: %v", pod, err)
+	}
+	if current.Status.PodIP == "" {
+		t.Fatalf("pod %s has no IP", pod)
+	}
 	return endpoints{
-		client: &http.Client{Transport: transport, Timeout: requestTimeout},
-		host:   c.namespace + "." + pod,
+		client: &http.Client{Transport: curlTransport{cluster: c}, Timeout: requestTimeout},
+		host:   current.Status.PodIP,
 		ports:  ports,
 	}
+}
+
+// curlTransport sends every request with curl from the client pod, so the
+// test's HTTP helpers and the translator scraper work unchanged from inside
+// the cluster. Response headers are not returned.
+type curlTransport struct {
+	cluster *cluster
+}
+
+func (tr curlTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	cmd := []string{
+		"curl", "--silent", "--show-error",
+		"--max-time", strconv.Itoa(int(requestTimeout.Seconds())),
+		"--request", req.Method,
+		// The status code follows the body on a line of its own.
+		"--write-out", `\n%{http_code}`,
+	}
+	for name, values := range req.Header {
+		for _, value := range values {
+			cmd = append(cmd, "--header", name+": "+value)
+		}
+	}
+	if req.Body != nil {
+		body, err := io.ReadAll(req.Body)
+		_ = req.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		cmd = append(cmd, "--data-binary", string(body))
+	}
+	cmd = append(cmd, req.URL.String())
+
+	out, err := tr.cluster.exec(req.Context(), cmd)
+	if err != nil {
+		return nil, err
+	}
+	split := strings.LastIndexByte(out, '\n')
+	if split < 0 {
+		return nil, fmt.Errorf("curl %s: no status code in output %q", req.URL, out)
+	}
+	code, err := strconv.Atoi(out[split+1:])
+	if err != nil {
+		return nil, fmt.Errorf("curl %s: invalid status code %q", req.URL, out[split+1:])
+	}
+	return &http.Response{
+		Status:     fmt.Sprintf("%d %s", code, http.StatusText(code)),
+		StatusCode: code,
+		Header:     http.Header{},
+		Body:       io.NopCloser(strings.NewReader(out[:split])),
+		Request:    req,
+	}, nil
+}
+
+// exec runs a command in the client pod and returns its stdout.
+func (c *cluster) exec(ctx context.Context, cmd []string) (string, error) {
+	req := c.client.CoreV1().RESTClient().Post().
+		Resource("pods").Namespace(c.namespace).Name(clientPodName).SubResource("exec").
+		VersionedParams(&corev1.PodExecOptions{
+			Container: clientPodName,
+			Command:   cmd,
+			Stdout:    true,
+			Stderr:    true,
+		}, scheme.ParameterCodec)
+	executor, err := remotecommand.NewSPDYExecutor(c.config, http.MethodPost, req.URL())
+	if err != nil {
+		return "", fmt.Errorf("create executor: %w", err)
+	}
+	var stdout, stderr bytes.Buffer
+	if err := executor.StreamWithContext(ctx, remotecommand.StreamOptions{Stdout: &stdout, Stderr: &stderr}); err != nil {
+		return "", fmt.Errorf("exec in pod %s: %w: %s", clientPodName, err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.String(), nil
 }
 
 func (e endpoints) url(port int32, path string) string {
