@@ -33,6 +33,19 @@ IMAGE_TAG ?= $(IMAGE_REPO):$(GIT_TAG)
 IMAGE ?= model-serving-signals/exporter:dev
 KIND_CLUSTER_NAME ?= kind
 
+# E2E_PROFILE is the profile the e2e test checks the exporter against.
+E2E_PROFILE ?= catalog/profiles/vllm.yaml
+# The path to the E2E manifest file: the model server with the exporter as a sidecar.
+# It can be overridden to run against a real engine, e.g. examples/vllm/deployment.yaml.
+E2E_MANIFEST_PATH ?= test/testdata/mocker-deployment.yaml
+# E2E_IMAGE specifies the exporter image to be used when running e2e tests using make test-e2e.
+# it defaults to the local dev image, but can be overwritten to test specific tags, releases, etc.
+E2E_IMAGE ?= $(IMAGE)
+# E2E_USE_KIND is a flag used in test-e2e target. when set to true it will load the e2e image into the kind cluster.
+# it is possible though to run e2e tests against clusters other than kind.
+# in such a case, it is the user's responsibility to load the image into the cluster.
+E2E_USE_KIND ?= true
+
 LOCALBIN ?= $(shell pwd)/bin
 GOLANGCI_LINT ?= $(LOCALBIN)/golangci-lint
 GOLANGCI_LINT_VERSION ?= v2.15.0
@@ -105,12 +118,9 @@ update-contract-golden: ## Regenerate the contract signals golden file.
 	go test ./pkg/contract -run TestSignalsGolden -update
 
 .PHONY: test-e2e
-test-e2e: kind ## Run Dynamo mocker end-to-end tests in kind.
-	PATH="$(LOCALBIN):$$PATH" ./hack/test-e2e.sh
-
-.PHONY: test-e2e-gpu
-test-e2e-gpu: ## Run optional real-engine validation in an existing GPU cluster.
-	./hack/test-e2e-gpu.sh
+test-e2e: kind ## Run end-to-end tests for E2E_PROFILE against a Kubernetes cluster.
+	PATH="$(LOCALBIN):$$PATH" E2E_PROFILE=$(E2E_PROFILE) E2E_MANIFEST_PATH=$(E2E_MANIFEST_PATH) \
+		E2E_IMAGE=$(E2E_IMAGE) E2E_USE_KIND=$(E2E_USE_KIND) ./hack/test-e2e.sh
 
 ##@ Grafana
 

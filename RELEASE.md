@@ -94,29 +94,24 @@ Complete the release issue checklist and ensure that:
   make test
   ```
 
-- The end-to-end test passes:
+- The end-to-end test passes for every catalog profile:
 
   ```shell
-  make test-e2e
+  for profile in vllm sglang trt-llm; do E2E_PROFILE=$profile make test-e2e; done
   ```
 
-  This test requires Docker, kind, kubectl, Go, and curl and recreates a disposable cluster.
-- Optionally, run the real-GPU validation test suite before a release if you have access to a GPU Kubernetes cluster:
+  This test requires Docker, kind, kubectl, and Go. Each run uses the active kind cluster, or creates a disposable one when there is no active kube context.
+- Optionally, run the test against a real engine before a release if you have access to a GPU Kubernetes cluster:
 
   ```shell
-  make test-e2e-gpu
+  E2E_PROFILE=<profile> \
+    E2E_MANIFEST_PATH=examples/<engine>/deployment.yaml \
+    E2E_USE_KIND=false \
+    E2E_IMAGE=<exporter-image> \
+    make test-e2e
   ```
 
-  By default, the test uses the staging `us-central1-docker.pkg.dev/k8s-staging-images/model-serving-signals/metrics-exporter:main` image and creates a temporary namespace named `mss-gpu-e2e-<Unix timestamp>`. To use a different image or namespace, set `E2E_GPU_EXPORTER_IMAGE` or `E2E_GPU_NAMESPACE`. The selected namespace must not already exist because the test creates it and deletes it when finished. The exporter image must already be pushed to a registry that the cluster can access.
-
-  ```shell
-  E2E_GPU_NAMESPACE=<temporary-namespace> \
-    E2E_GPU_EXPORTER_IMAGE=<exporter-image> \
-    INFERENCE_ENGINE=<engine> \
-    make test-e2e-gpu
-  ```
-
-  This manual check deploys the selected real inference-engine example with the exporter sidecar and compares the engine's native metrics with the exported contract metrics. It currently supports `INFERENCE_ENGINE=vllm`; see [test/e2e/README.md](./test/e2e/README.md) for available variables and how to add an engine. It is not a Prow job or a required PR check, and its result does not need to be recorded in the release issue.
+  This manual check deploys the selected real inference-engine example with the exporter sidecar into the active kube context and compares the engine's native metrics with the exported contract metrics. The test creates the `mss-e2e` namespace (override with `E2E_NS`) and deletes it when finished, so the namespace must not already exist. The exporter image must already be pushed to a registry that the cluster can access. See [test/e2e/README.md](./test/e2e/README.md) for available variables and how to add an engine. It is not a Prow job or a required PR check, and its result does not need to be recorded in the release issue.
 - The release image name and tag are correct, and the image will contain the intended catalog profiles.
 - Any release-specific documentation uses the released image rather than the `:main` staging image where appropriate.
 

@@ -18,63 +18,51 @@ package e2e
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	"sigs.k8s.io/yaml"
 )
 
 const (
-	defaultNamespace = "default"
+	defaultNamespace = "mss-e2e"
 	metricsPath      = "/metrics"
 
-	// The first engine downloads the tokenizer, so readiness can take a while.
-	podReadyTimeout  = 10 * time.Minute
-	servableTimeout  = 2 * time.Minute
-	podDeleteTimeout = 2 * time.Minute
-	pollInterval     = 2 * time.Second
-	logTailLines     = 50
+	// A real engine downloads and loads its model, so readiness can take a while.
+	deploymentReadyTimeout = 15 * time.Minute
+	servableTimeout        = 2 * time.Minute
+	namespaceDeleteTimeout = 2 * time.Minute
+	pollInterval           = 2 * time.Second
+	logTailLines           = 50
 
 	// requestTimeout bounds every HTTP request to the pod. Port-forward streams
 	// do not support deadlines, so this is what stops a hung request.
 	requestTimeout = 2 * time.Minute
 )
 
-// Images default to these tags; hack/test-e2e.sh reads them from here to load
-// them into kind. E2E_DYNAMO_IMAGE and E2E_EXPORTER_IMAGE override them.
 const (
-	// A nightly, because no stable Dynamo release includes ai-dynamo/dynamo#17200 yet.
-	defaultDynamoImage   = "nvcr.io/nvidia/ai-dynamo/dynamo-planner-nightly:20261103-e37f0b9"
-	defaultExporterImage = "model-serving-signals/exporter:dev"
-)
+	// exporterContainer is the name every e2e manifest gives the exporter sidecar.
+	exporterContainer = "metrics-exporter"
 
-const (
-	podName = "mss-e2e"
-
-	inferencePort     = 8000
-	engineMetricsPort = 8081
-	exporterPort      = 9464
-
-	// mockerModel is the model the mocker serves; only its tokenizer is downloaded.
-	mockerModel = "Qwen/Qwen3-0.6B"
-
-	// The frontend and mocker find each other through file-based discovery on
-	// this shared volume, so no Dynamo operator, etcd or NATS is needed.
-	discoveryVolume = "dynamo-kv"
-	discoveryPath   = "/dynamo-kv"
+	// Placeholders the test replaces in the manifest.
+	profilePlaceholder          = "$E2E_PROFILE"
+	mockerEngineTypePlaceholder = "$E2E_MOCKER_ENGINE_TYPE"
 )
 
 // mockerEngineTypes maps a catalog profile name to the mocker's --engine-type.
@@ -84,100 +72,71 @@ var mockerEngineTypes = map[string]string{
 	"trt-llm": "trtllm",
 }
 
-// mockerPod returns the e2e workload for one engine: a CPU-only Dynamo
-// frontend and mocker plus the exporter, all in one pod. The mocker emits the
-// engine-native metrics selected by --engine-type; the exporter scrapes them
-// over localhost and re-emits the mapped contract metrics.
-func mockerPod(t *testing.T, engine string) *corev1.Pod {
+// loadDeployment reads the Deployment manifest at path, fills its placeholders
+// for the profile under test, and overrides the exporter image with E2E_IMAGE
+// when it is set.
+func loadDeployment(t *testing.T, path, profileName string) *appsv1.Deployment {
 	t.Helper()
-	engineType, ok := mockerEngineTypes[engine]
-	if !ok {
-		t.Fatalf("no mocker engine type for profile %q", engine)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
 	}
-	dynamoImage := envOr("E2E_DYNAMO_IMAGE", defaultDynamoImage)
-	discovery := corev1.EnvVar{Name: "DYN_FILE_KV", Value: discoveryPath}
-	mounts := []corev1.VolumeMount{{Name: discoveryVolume, MountPath: discoveryPath}}
+	manifest := strings.ReplaceAll(string(raw), profilePlaceholder, profileName)
+	if strings.Contains(manifest, mockerEngineTypePlaceholder) {
+		engineType, ok := mockerEngineTypes[profileName]
+		if !ok {
+			t.Fatalf("no mocker engine type for profile %q", profileName)
+		}
+		manifest = strings.ReplaceAll(manifest, mockerEngineTypePlaceholder, engineType)
+	}
 
-	return &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:   podName,
-			Labels: map[string]string{"app": podName},
-		},
-		Spec: corev1.PodSpec{
-			RestartPolicy: corev1.RestartPolicyNever,
-			Volumes: []corev1.Volume{{
-				Name:         discoveryVolume,
-				VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
-			}},
-			Containers: []corev1.Container{
-				{
-					// OpenAI-compatible frontend that routes inference to the mocker.
-					Name:  "frontend",
-					Image: dynamoImage,
-					Command: []string{
-						"python3", "-m", "dynamo.frontend",
-						"--http-port=8000",
-						"--discovery-backend=file",
-					},
-					Env:          []corev1.EnvVar{discovery},
-					VolumeMounts: mounts,
-					Ports:        []corev1.ContainerPort{{Name: "inference", ContainerPort: inferencePort}},
-					ReadinessProbe: &corev1.Probe{
-						ProbeHandler: corev1.ProbeHandler{
-							HTTPGet: &corev1.HTTPGetAction{Path: "/health", Port: intstr.FromInt32(inferencePort)},
-						},
-						InitialDelaySeconds: 5,
-						PeriodSeconds:       2,
-					},
-				},
-				{
-					// CPU-only simulated engine: fakes inference and emits
-					// engine-native metrics from its system server.
-					Name:  "engine",
-					Image: dynamoImage,
-					Command: []string{
-						"python3", "-m", "dynamo.mocker",
-						"--model-path=" + mockerModel,
-						"--engine-type=" + engineType,
-						"--discovery-backend=file",
-						// Slow simulated prefill and decode so a request stays in-flight
-						// long enough for the test to observe a non-zero running gauge.
-						"--speedup-ratio=0.1",
-					},
-					Env:          []corev1.EnvVar{discovery, {Name: "DYN_SYSTEM_PORT", Value: "8081"}},
-					VolumeMounts: mounts,
-					Ports:        []corev1.ContainerPort{{Name: "engine-metrics", ContainerPort: engineMetricsPort}},
-					ReadinessProbe: &corev1.Probe{
-						ProbeHandler: corev1.ProbeHandler{
-							HTTPGet: &corev1.HTTPGetAction{Path: metricsPath, Port: intstr.FromInt32(engineMetricsPort)},
-						},
-						InitialDelaySeconds: 5,
-						PeriodSeconds:       2,
-					},
-				},
-				{
-					// Built by `make image-load` and loaded into the kind cluster.
-					Name:            "exporter",
-					Image:           envOr("E2E_EXPORTER_IMAGE", defaultExporterImage),
-					ImagePullPolicy: corev1.PullNever,
-					Args: []string{
-						"--profile=/catalog/profiles/" + engine + ".yaml",
-						"--engine-host=localhost",
-						"--engine-metrics-port=8081",
-						"--exporter-metrics-port=9464",
-					},
-					Ports: []corev1.ContainerPort{{Name: "contract", ContainerPort: exporterPort}},
-					ReadinessProbe: &corev1.Probe{
-						ProbeHandler: corev1.ProbeHandler{
-							HTTPGet: &corev1.HTTPGetAction{Path: metricsPath, Port: intstr.FromInt32(exporterPort)},
-						},
-						InitialDelaySeconds: 2,
-						PeriodSeconds:       2,
-					},
-				},
-			},
-		},
+	deployment := &appsv1.Deployment{}
+	if err := yaml.Unmarshal([]byte(manifest), deployment); err != nil {
+		t.Fatalf("parse manifest %s: %v", path, err)
 	}
+	if deployment.Kind != "Deployment" {
+		t.Fatalf("manifest %s must be a single Deployment, got kind %q", path, deployment.Kind)
+	}
+	if image := os.Getenv("E2E_IMAGE"); image != "" {
+		exporterOf(t, deployment).Image = image
+	}
+	return deployment
+}
+
+// exporterOf returns the exporter sidecar of the deployment.
+func exporterOf(t *testing.T, deployment *appsv1.Deployment) *corev1.Container {
+	t.Helper()
+	containers := deployment.Spec.Template.Spec.Containers
+	for i := range containers {
+		if containers[i].Name == exporterContainer {
+			return &containers[i]
+		}
+	}
+	t.Fatalf("deployment %s has no %q container", deployment.Name, exporterContainer)
+	return nil
+}
+
+// exporterFlag returns the value of the exporter's --name=value argument.
+func exporterFlag(t *testing.T, exporter *corev1.Container, name string) string {
+	t.Helper()
+	for _, arg := range exporter.Args {
+		if value, ok := strings.CutPrefix(arg, "--"+name+"="); ok {
+			return value
+		}
+	}
+	t.Fatalf("container %q must set --%s=<value>", exporter.Name, name)
+	return ""
+}
+
+// exporterPortFlag returns the exporter's --name=<port> argument as a port.
+func exporterPortFlag(t *testing.T, exporter *corev1.Container, name string) int {
+	t.Helper()
+	value := exporterFlag(t, exporter, name)
+	port, err := strconv.Atoi(value)
+	if err != nil {
+		t.Fatalf("invalid --%s %q: must be a TCP port", name, value)
+	}
+	return port
 }
 
 func envOr(name, fallback string) string {
@@ -187,27 +146,22 @@ func envOr(name, fallback string) string {
 	return fallback
 }
 
-// cluster wraps the clients for the kind cluster created by hack/test-e2e.sh.
+// cluster wraps the clients for the cluster in the current kube context.
 type cluster struct {
 	config    *rest.Config
 	client    kubernetes.Interface
 	namespace string
 }
 
-// newCluster connects to the context in E2E_KUBE_CONTEXT, and skips the test
-// when it is unset so a plain `go test ./...` never touches a real cluster.
+// newCluster connects to the current kube context. The namespace is E2E_NS.
 func newCluster(t *testing.T) *cluster {
 	t.Helper()
-	kubeContext := os.Getenv("E2E_KUBE_CONTEXT")
-	if kubeContext == "" {
-		t.Skip("E2E_KUBE_CONTEXT is unset; run `make test-e2e`")
-	}
 	config, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
 		clientcmd.NewDefaultClientConfigLoadingRules(),
-		&clientcmd.ConfigOverrides{CurrentContext: kubeContext},
+		&clientcmd.ConfigOverrides{},
 	).ClientConfig()
 	if err != nil {
-		t.Fatalf("load kubeconfig context %q: %v", kubeContext, err)
+		t.Fatalf("load kubeconfig: %v", err)
 	}
 	client, err := kubernetes.NewForConfig(config)
 	if err != nil {
@@ -216,41 +170,83 @@ func newCluster(t *testing.T) *cluster {
 	return &cluster{
 		config:    config,
 		client:    client,
-		namespace: envOr("E2E_GPU_NAMESPACE", defaultNamespace),
+		namespace: envOr("E2E_NS", defaultNamespace),
 	}
 }
 
-// deploy creates the pod, waits until it is ready, and registers a cleanup
-// that dumps its state on failure and deletes it, so the next engine can
-// reuse the pod name.
-func (c *cluster) deploy(t *testing.T, pod *corev1.Pod) {
+// createNamespace creates the test namespace and registers a cleanup that
+// deletes it, together with everything the test deployed into it.
+func (c *cluster) createNamespace(t *testing.T) {
 	t.Helper()
-	pods := c.client.CoreV1().Pods(c.namespace)
-	if _, err := pods.Create(t.Context(), pod, metav1.CreateOptions{}); err != nil {
-		t.Fatalf("create pod %s: %v", pod.Name, err)
+	namespaces := c.client.CoreV1().Namespaces()
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: c.namespace}}
+	if _, err := namespaces.Create(t.Context(), ns, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create namespace %s: %v", c.namespace, err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), podDeleteTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), namespaceDeleteTimeout)
 		defer cancel()
-		if t.Failed() {
+		err := namespaces.Delete(ctx, c.namespace, metav1.DeleteOptions{})
+		if err != nil && !apierrors.IsNotFound(err) {
+			t.Errorf("delete namespace %s: %v", c.namespace, err)
+			return
+		}
+		err = wait.PollUntilContextCancel(ctx, pollInterval, true, func(ctx context.Context) (bool, error) {
+			_, err := namespaces.Get(ctx, c.namespace, metav1.GetOptions{})
+			return apierrors.IsNotFound(err), nil
+		})
+		if err != nil {
+			t.Errorf("wait for namespace %s to be deleted: %v", c.namespace, err)
+		}
+	})
+}
+
+// deploy creates the deployment, waits until one of its pods is ready, and
+// returns that pod's name. It registers a cleanup that dumps the pods' state on
+// failure; the namespace cleanup deletes them.
+func (c *cluster) deploy(t *testing.T, deployment *appsv1.Deployment) string {
+	t.Helper()
+	deployment.Namespace = c.namespace
+	deployments := c.client.AppsV1().Deployments(c.namespace)
+	if _, err := deployments.Create(t.Context(), deployment, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create deployment %s: %v", deployment.Name, err)
+	}
+	podSelector := metav1.ListOptions{LabelSelector: metav1.FormatLabelSelector(deployment.Spec.Selector)}
+	pods := c.client.CoreV1().Pods(c.namespace)
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+		defer cancel()
+		list, err := pods.List(ctx, podSelector)
+		if err != nil {
+			t.Logf("list pods of deployment %s for debugging: %v", deployment.Name, err)
+			return
+		}
+		for _, pod := range list.Items {
 			c.dumpPod(ctx, t, pod.Name)
 		}
-		c.deletePod(ctx, t, pod.Name)
 	})
 
-	err := wait.PollUntilContextTimeout(t.Context(), pollInterval, podReadyTimeout, true, func(ctx context.Context) (bool, error) {
-		current, err := pods.Get(ctx, pod.Name, metav1.GetOptions{})
+	var podName string
+	err := wait.PollUntilContextTimeout(t.Context(), pollInterval, deploymentReadyTimeout, true, func(ctx context.Context) (bool, error) {
+		list, err := pods.List(ctx, podSelector)
 		if err != nil {
 			return false, err
 		}
-		if current.Status.Phase == corev1.PodFailed || current.Status.Phase == corev1.PodSucceeded {
-			return false, fmt.Errorf("pod exited with phase %s", current.Status.Phase)
+		for _, pod := range list.Items {
+			if isReady(&pod) {
+				podName = pod.Name
+				return true, nil
+			}
 		}
-		return isReady(current), nil
+		return false, nil
 	})
 	if err != nil {
-		t.Fatalf("wait for pod %s to be ready: %v", pod.Name, err)
+		t.Fatalf("wait for deployment %s to have a ready pod: %v", deployment.Name, err)
 	}
+	return podName
 }
 
 func isReady(pod *corev1.Pod) bool {
@@ -260,23 +256,6 @@ func isReady(pod *corev1.Pod) bool {
 		}
 	}
 	return false
-}
-
-func (c *cluster) deletePod(ctx context.Context, t *testing.T, name string) {
-	pods := c.client.CoreV1().Pods(c.namespace)
-	gracePeriod := int64(0)
-	err := pods.Delete(ctx, name, metav1.DeleteOptions{GracePeriodSeconds: &gracePeriod})
-	if err != nil && !apierrors.IsNotFound(err) {
-		t.Errorf("delete pod %s: %v", name, err)
-		return
-	}
-	err = wait.PollUntilContextCancel(ctx, pollInterval, true, func(ctx context.Context) (bool, error) {
-		_, err := pods.Get(ctx, name, metav1.GetOptions{})
-		return apierrors.IsNotFound(err), nil
-	})
-	if err != nil {
-		t.Errorf("wait for pod %s to be deleted: %v", name, err)
-	}
 }
 
 // dumpPod logs the pod's status and the tail of every container's logs.
@@ -304,9 +283,9 @@ func (c *cluster) dumpPod(ctx context.Context, t *testing.T, name string) {
 
 // endpointPorts groups the three container ports the e2e test reaches.
 type endpointPorts struct {
-	inference     int32
-	engineMetrics int32
-	exporter      int32
+	inference     int
+	engineMetrics int
+	exporter      int
 }
 
 // endpoints addresses one pod's container ports through the API server's
@@ -317,21 +296,9 @@ type endpoints struct {
 	ports  endpointPorts
 }
 
-// mockerPorts are the ports used by the CPU suite's Dynamo mocker pod.
-var mockerPorts = endpointPorts{
-	inference:     8000,
-	engineMetrics: 8081,
-	exporter:      9464,
-}
-
 // endpoints returns the HTTP endpoints of the named pod. Idle port-forward
-// connections are closed when the test ends, before the pod is reused.
-func (c *cluster) endpoints(t *testing.T, pod string) endpoints {
-	return c.endpointsWithPorts(t, pod, mockerPorts)
-}
-
-// endpointsWithPorts is like endpoints but lets the caller override the ports.
-func (c *cluster) endpointsWithPorts(t *testing.T, pod string, ports endpointPorts) endpoints {
+// connections are closed when the test ends.
+func (c *cluster) endpoints(t *testing.T, pod string, ports endpointPorts) endpoints {
 	t.Helper()
 	transport := newPodTransport(c.client, c.config)
 	t.Cleanup(transport.CloseIdleConnections)
@@ -342,7 +309,7 @@ func (c *cluster) endpointsWithPorts(t *testing.T, pod string, ports endpointPor
 	}
 }
 
-func (e endpoints) url(port int32, path string) string {
+func (e endpoints) url(port int, path string) string {
 	return fmt.Sprintf("http://%s:%d%s", e.host, port, path)
 }
 
@@ -350,13 +317,23 @@ func (e endpoints) inferenceURL(path string) string { return e.url(e.ports.infer
 func (e endpoints) engineMetricsURL() string        { return e.url(e.ports.engineMetrics, metricsPath) }
 func (e endpoints) exporterMetricsURL() string      { return e.url(e.ports.exporter, metricsPath) }
 
-// waitServable polls until the frontend lists the model and both metrics
-// endpoints answer. Pod readiness does not cover model discovery.
-func waitServable(t *testing.T, ep endpoints, servedModel string) {
+// waitServable polls until the inference endpoint lists a model and both
+// metrics endpoints answer, and returns the model's name. Pod readiness does
+// not cover model discovery.
+func waitServable(t *testing.T, ep endpoints) string {
 	t.Helper()
+	var servedModel string
 	err := wait.PollUntilContextTimeout(t.Context(), time.Second, servableTimeout, true, func(ctx context.Context) (bool, error) {
 		models, err := get(ctx, ep.client, ep.inferenceURL("/v1/models"))
-		if err != nil || !strings.Contains(models, servedModel) {
+		if err != nil {
+			return false, nil
+		}
+		var list struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(models), &list); err != nil || len(list.Data) == 0 {
 			return false, nil
 		}
 		for _, u := range []string{ep.engineMetricsURL(), ep.exporterMetricsURL()} {
@@ -364,11 +341,13 @@ func waitServable(t *testing.T, ep endpoints, servedModel string) {
 				return false, nil
 			}
 		}
+		servedModel = list.Data[0].ID
 		return true, nil
 	})
 	if err != nil {
-		t.Fatalf("model %s never became servable: %v", servedModel, err)
+		t.Fatalf("no model became servable: %v", err)
 	}
+	return servedModel
 }
 
 func get(ctx context.Context, client *http.Client, url string) (string, error) {

@@ -14,12 +14,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package e2e verifies the metrics exporter end to end against simulated
-// inference engines. hack/test-e2e.sh creates a kind cluster and loads the
-// images; this test does the rest. For each engine in E2E_ENGINES it deploys the
-// Dynamo mocker + exporter pod, reaches it through the API server's port-forward,
-// drives inference load, and checks every contract signal against the native
-// metric that feeds it.
+// Package e2e verifies the metrics exporter end to end against one inference
+// engine and one profile. hack/test-e2e.sh prepares the cluster and the exporter
+// image; this test does the rest. It deploys the manifest in E2E_MANIFEST_PATH
+// (a simulated or a real engine with the exporter as a sidecar), reaches it
+// through the API server's port-forward, drives inference load, and checks
+// every contract signal of the profile in E2E_PROFILE against the native metric
+// that feeds it.
 //
 // The test controls timing: it first lets a batch of requests complete
 // (populating histograms), then holds one request in-flight so the running
@@ -59,68 +60,52 @@ import (
 
 const (
 	// go test runs in the package directory.
-	profilesDir    = "../../catalog/profiles"
-	defaultEngines = "vllm sglang trt-llm"
-	warmupCount    = 5
-	scrapeTimeout  = 5 * time.Second
+	profilesDir          = "../../catalog/profiles"
+	defaultInferencePort = 8000
+	inferenceTimeout     = 5 * time.Minute
+	warmupRequestCount   = 5
+	scrapeTimeout        = 5 * time.Second
 )
 
-// TestExporterMatchesEngine runs the check once per engine. Engines run one at
-// a time because they share the pod name and the cluster.
+// TestExporterMatchesEngine deploys the manifest in E2E_MANIFEST_PATH and
+// checks the exporter against the profile in E2E_PROFILE. It skips when
+// E2E_MANIFEST_PATH is unset so a plain `go test ./...` never touches a cluster.
 func TestExporterMatchesEngine(t *testing.T) {
-	c := newCluster(t)
-	engines := os.Getenv("E2E_ENGINES")
-	if engines == "" {
-		engines = defaultEngines
+	manifestPath := os.Getenv("E2E_MANIFEST_PATH")
+	if manifestPath == "" {
+		t.Skip("E2E_MANIFEST_PATH is unset; run `make test-e2e`")
 	}
-	for _, engine := range strings.Fields(engines) {
-		t.Run(engine, func(t *testing.T) {
-			prof, err := profile.New(filepath.Join(profilesDir, engine+".yaml"))
-			if err != nil {
-				t.Fatalf("load profile: %v", err)
-			}
-			pod := mockerPod(t, engine)
-			c.deploy(t, pod)
-
-			ep := c.endpoints(t, pod.Name)
-			waitServable(t, ep, mockerModel)
-			checkExporter(t, prof, ep, mockerModel)
-		})
+	profileName := os.Getenv("E2E_PROFILE")
+	if profileName == "" {
+		t.Fatal("E2E_PROFILE is unset; run `make test-e2e`")
 	}
-}
-
-func TestRealEngine(t *testing.T) {
-	engine := os.Getenv("E2E_REAL_ENGINE")
-	if engine == "" {
-		t.Skip("E2E_REAL_ENGINE is unset; run `make test-e2e-gpu`")
-	}
-	pod := os.Getenv("E2E_REAL_POD")
-	if pod == "" {
-		t.Fatal("E2E_REAL_POD is unset; the harness must pass the deployed pod name")
-	}
-	model := os.Getenv("E2E_REAL_MODEL")
-	if model == "" {
-		t.Fatal("E2E_REAL_MODEL is unset; the harness must pass the served model name")
-	}
-
-	c := newCluster(t) // skips unless E2E_KUBE_CONTEXT is set
-	prof, err := profile.New(filepath.Join(profilesDir, engine+".yaml"))
+	prof, err := profile.New(filepath.Join(profilesDir, profileName+".yaml"))
 	if err != nil {
-		t.Fatalf("load profile for %q: %v", engine, err)
+		t.Fatalf("load profile %q: %v", profileName, err)
 	}
-	ep := c.endpointsWithPorts(t, pod, endpointPorts{
-		inference:     envPort(t, "E2E_REAL_INFERENCE_PORT", 8000),
-		engineMetrics: envPort(t, "E2E_REAL_ENGINE_METRICS_PORT", 8000),
-		exporter:      envPort(t, "E2E_REAL_EXPORTER_PORT", 9464),
-	})
 
-	waitServable(t, ep, model)
-	waitForInference(t, ep, model, 5*time.Minute)
+	deployment := loadDeployment(t, manifestPath, profileName)
+	exporter := exporterOf(t, deployment)
+	if got := exporterFlag(t, exporter, "profile"); filepath.Base(got) != profileName+".yaml" {
+		t.Fatalf("manifest %s runs the exporter with profile %q, not E2E_PROFILE %q", manifestPath, got, profileName)
+	}
+	ports := endpointPorts{
+		inference:     envPort(t, "E2E_INFERENCE_PORT", defaultInferencePort),
+		engineMetrics: exporterPortFlag(t, exporter, "engine-metrics-port"),
+		exporter:      exporterPortFlag(t, exporter, "exporter-metrics-port"),
+	}
+
+	c := newCluster(t)
+	c.createNamespace(t)
+	ep := c.endpoints(t, c.deploy(t, deployment), ports)
+
+	model := waitServable(t, ep)
+	waitForInference(t, ep, model, inferenceTimeout)
 	checkExporter(t, prof, ep, model)
 }
 
-// envPort reads a TCP port from the environment, falling back to the default.
-func envPort(t *testing.T, name string, fallback int32) int32 {
+// envPort reads a port from the environment, falling back to the default.
+func envPort(t *testing.T, name string, fallback int) int {
 	t.Helper()
 	value := os.Getenv(name)
 	if value == "" {
@@ -130,7 +115,7 @@ func envPort(t *testing.T, name string, fallback int32) int32 {
 	if err != nil || port < 1 || port > 65535 {
 		t.Fatalf("invalid %s %q: must be a TCP port", name, value)
 	}
-	return int32(port)
+	return port
 }
 
 // checkExporter proves the full scrape -> map -> emit path: for every signal
@@ -141,12 +126,12 @@ func checkExporter(t *testing.T, prof *profile.Profile, ep endpoints, model stri
 	if len(prof.Signals) == 0 {
 		t.Fatal("profile declares no signals")
 	}
-	engineScraper := translator.NewHTTPScraperWithClient(ep.client, ep.host, int(ep.ports.engineMetrics), metricsPath)
-	exporterScraper := translator.NewHTTPScraperWithClient(ep.client, ep.host, int(ep.ports.exporter), metricsPath)
+	engineScraper := translator.NewHTTPScraperWithClient(ep.client, ep.host, ep.ports.engineMetrics, metricsPath)
+	exporterScraper := translator.NewHTTPScraperWithClient(ep.client, ep.host, ep.ports.exporter, metricsPath)
 	completionsURL := ep.inferenceURL("/v1/completions")
 
 	// Phase 1: let a batch of requests complete so histograms are populated.
-	for i := 0; i < warmupCount; i++ {
+	for i := 0; i < warmupRequestCount; i++ {
 		if err := infer(t.Context(), ep.client, completionsURL, model, 16); err != nil {
 			t.Fatalf("warmup inference request: %v", err)
 		}
@@ -336,34 +321,24 @@ func waitForInference(t *testing.T, ep endpoints, model string, timeout time.Dur
 	}
 }
 
-func inferenceReadyAttempt(
-	ctx context.Context,
-	ep endpoints,
-	model string,
-) (ready bool, retryDetail string, err error) {
+func inferenceReadyAttempt(ctx context.Context, ep endpoints, model string) (ready bool, retryDetail string, err error) {
 	requestBody, err := json.Marshal(map[string]any{
 		"model":      model,
 		"prompt":     "readiness probe",
 		"max_tokens": 1,
 	})
 	if err != nil {
-		return false, "", fmt.Errorf("marshal inference probe: %w", err)
+		return false, "", fmt.Errorf("failed to marshal inference probe: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(
-		ctx,
-		http.MethodPost,
-		ep.inferenceURL("/v1/completions"),
-		bytes.NewReader(requestBody),
-	)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ep.inferenceURL("/v1/completions"), bytes.NewReader(requestBody))
 	if err != nil {
-		return false, "", fmt.Errorf("create inference probe: %w", err)
+		return false, "", fmt.Errorf("failed to create inference probe: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := ep.client.Do(req)
-	if err != nil {
-		// During startup, the endpoint may not yet accept connections.
+	if err != nil { // During startup, the endpoint may not yet accept connections.
 		return false, err.Error(), nil
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -492,7 +467,7 @@ func assertBuckets(t *testing.T, labels string, native, emitted *dto.Histogram) 
 	}
 }
 
-func assertEqual(t *testing.T, what string, want, got float64) {
+func assertEqual(t *testing.T, what string, want float64, got float64) {
 	t.Helper()
 	// Tiny delta for float sums that round-trip through text exposition; integer counts compare exactly within it.
 	assert.InDelta(t, want, got, 1e-9, "%s mismatch: native=%v exporter=%v", what, want, got)

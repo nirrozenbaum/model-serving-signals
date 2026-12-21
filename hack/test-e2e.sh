@@ -14,9 +14,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Creates a fresh kind cluster, loads the exporter and Dynamo images, then runs
-# the Go e2e test, which deploys and checks each engine in E2E_ENGINES.
-# The cluster is deleted on exit unless E2E_KEEP_CLUSTER=true.
+# Prepares the cluster and runs the Go e2e test, which deploys the manifest in
+# E2E_MANIFEST_PATH and checks the exporter against the profile in E2E_PROFILE.
+#
+# With E2E_USE_KIND=true the exporter image is built and loaded into the active
+# kind cluster, or into a new one when there is no active kube context. A cluster
+# created here is deleted on exit unless E2E_KEEP_CLUSTER=true.
+# Otherwise the test runs against the active kube context as is; loading the
+# image into that cluster is the caller's responsibility.
 
 set -o errexit
 set -o nounset
@@ -25,20 +30,21 @@ set -o pipefail
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "${REPO_ROOT}"
 
-KIND_CLUSTER_NAME="model-serving-signals-e2e"
-KIND_CONFIG_FILE="${REPO_ROOT}/test/e2e/kind-config.yaml"
-POD_SPEC="${REPO_ROOT}/test/e2e/utils.go"
-# The Go pod spec is the single source for the default images; the
-# E2E_EXPORTER_IMAGE and E2E_DYNAMO_IMAGE environment variables override them.
-go_const() { awk -F'"' -v name="$1" '$1 ~ "^[[:space:]]*" name "[[:space:]]*=" { print $2; exit }' "${POD_SPEC}"; }
-EXPORTER_IMAGE="${E2E_EXPORTER_IMAGE:-$(go_const defaultExporterImage)}"
-DYNAMO_IMAGE="${E2E_DYNAMO_IMAGE:-$(go_const defaultDynamoImage)}"
+: "${E2E_PROFILE:?must be set; run make test-e2e}"
+: "${E2E_MANIFEST_PATH:?must be set; run make test-e2e}"
+: "${E2E_IMAGE:?must be set; run make test-e2e}"
 
+KIND_CLUSTER_NAME="model-serving-signals-e2e"
+
+# go test runs in the package directory, so pass the manifest as an absolute path.
+[[ "${E2E_MANIFEST_PATH}" == /* ]] || E2E_MANIFEST_PATH="${REPO_ROOT}/${E2E_MANIFEST_PATH}"
+
+created_cluster=false
 log() { echo "[e2e] $*"; }
 
 cleanup() {
   local code=$?
-  if [[ "${E2E_KEEP_CLUSTER:-}" != "true" ]]; then
+  if [[ "${created_cluster}" == "true" && "${E2E_KEEP_CLUSTER:-}" != "true" ]]; then
     log "deleting kind cluster ${KIND_CLUSTER_NAME}"
     kind delete cluster --name "${KIND_CLUSTER_NAME}" >/dev/null 2>&1 || true
   fi
@@ -46,32 +52,41 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for bin in kind kubectl go docker; do
-  command -v "${bin}" >/dev/null 2>&1 || { log "required tool not found: ${bin}"; exit 1; }
-done
-[[ -n "${EXPORTER_IMAGE}" && -n "${DYNAMO_IMAGE}" ]] || { log "images not found in ${POD_SPEC}"; exit 1; }
+require() {
+  for bin in "$@"; do
+    command -v "${bin}" >/dev/null 2>&1 || { log "required tool not found: ${bin}"; exit 1; }
+  done
+}
 
-log "creating kind cluster ${KIND_CLUSTER_NAME}"
-kind delete cluster --name "${KIND_CLUSTER_NAME}" >/dev/null 2>&1 || true
-kind create cluster --name "${KIND_CLUSTER_NAME}" --config "${KIND_CONFIG_FILE}" --wait 120s
+if [[ "${E2E_USE_KIND:-true}" == "true" ]]; then
+  require kind kubectl go docker
+  if current_context=$(kubectl config current-context 2>/dev/null); then
+    if [[ "${current_context}" != kind-* ]]; then
+      log "the active kube context ${current_context} is not a kind cluster; switch context or set E2E_USE_KIND=false"
+      exit 1
+    fi
+    KIND_CLUSTER_NAME="${current_context#kind-}"
+    log "using the active kind cluster ${KIND_CLUSTER_NAME}"
+  else
+    log "no active kube context; creating kind cluster ${KIND_CLUSTER_NAME}"
+    kind create cluster --name "${KIND_CLUSTER_NAME}" --wait 120s
+    created_cluster=true
+  fi
 
-log "building and loading exporter image ${EXPORTER_IMAGE}"
-# Set IMAGE on the command line: CI (e.g. Prow) exports its own IMAGE.
-make image-load KIND_CLUSTER_NAME="${KIND_CLUSTER_NAME}" IMAGE="${EXPORTER_IMAGE}"
+  log "building and loading exporter image ${E2E_IMAGE}"
+  # Set IMAGE on the command line: CI (e.g. Prow) exports its own IMAGE.
+  make image-load KIND_CLUSTER_NAME="${KIND_CLUSTER_NAME}" IMAGE="${E2E_IMAGE}"
 
-log "pulling and loading Dynamo image ${DYNAMO_IMAGE}"
-# Save only the host platform: `kind load docker-image` exports the full
-# multi-arch index and fails on the platforms that weren't pulled.
-dynamo_platform="linux/$(go env GOARCH)"
-dynamo_archive=$(mktemp)
-docker pull --platform "${dynamo_platform}" "${DYNAMO_IMAGE}"
-docker save --platform "${dynamo_platform}" -o "${dynamo_archive}" "${DYNAMO_IMAGE}"
-kind load image-archive "${dynamo_archive}" --name "${KIND_CLUSTER_NAME}"
-rm -f "${dynamo_archive}"
+  # The image import can briefly stall the API server.
+  kubectl wait --for=condition=Ready nodes --all --timeout=120s
+else
+  require kubectl go
+  if ! kubectl config current-context >/dev/null 2>&1; then
+    log "no active kube context"
+    exit 1
+  fi
+fi
 
-# The image import can briefly stall the API server.
-kubectl --context "kind-${KIND_CLUSTER_NAME}" wait --for=condition=Ready nodes --all --timeout=120s
-
-log "running Go e2e tests"
-E2E_KUBE_CONTEXT="kind-${KIND_CLUSTER_NAME}" E2E_EXPORTER_IMAGE="${EXPORTER_IMAGE}" E2E_DYNAMO_IMAGE="${DYNAMO_IMAGE}" \
-  go test -count=1 -v -timeout 45m ./test/e2e/...
+log "running Go e2e tests for profile ${E2E_PROFILE} in context $(kubectl config current-context)"
+export E2E_PROFILE E2E_MANIFEST_PATH E2E_IMAGE
+go test -count=1 -v -timeout 45m ./test/e2e/...
