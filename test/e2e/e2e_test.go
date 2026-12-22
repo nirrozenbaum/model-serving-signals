@@ -69,13 +69,11 @@ const (
 // a time because they share the pod name and the cluster.
 func TestExporterMatchesEngine(t *testing.T) {
 	c := newCluster(t)
-	engines := os.Getenv("E2E_ENGINES")
-	if engines == "" {
-		engines = defaultEngines
-	}
-	for _, engine := range strings.Fields(engines) {
+	c.deploy(t, clientPod(t))
+	engines := envOr("E2E_ENGINES", defaultEngines)
+	for engine := range strings.FieldsSeq(engines) {
 		t.Run(engine, func(t *testing.T) {
-			prof, err := profile.New(filepath.Join(profilesDir, engine+".yaml"))
+			profile, err := profile.New(filepath.Join(profilesDir, fmt.Sprintf("%s.yaml", engine)))
 			if err != nil {
 				t.Fatalf("load profile: %v", err)
 			}
@@ -84,7 +82,7 @@ func TestExporterMatchesEngine(t *testing.T) {
 
 			ep := c.endpoints(t, pod.Name)
 			waitServable(t, ep, mockerModel)
-			checkExporter(t, prof, ep, mockerModel)
+			checkExporter(t, profile, ep, mockerModel)
 		})
 	}
 }
@@ -104,6 +102,7 @@ func TestRealEngine(t *testing.T) {
 	}
 
 	c := newCluster(t) // skips unless E2E_KUBE_CONTEXT is set
+	c.deploy(t, clientPod(t))
 	prof, err := profile.New(filepath.Join(profilesDir, engine+".yaml"))
 	if err != nil {
 		t.Fatalf("load profile for %q: %v", engine, err)

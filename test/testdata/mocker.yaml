@@ -1,0 +1,93 @@
+# The e2e workload for one engine: a CPU-only Dynamo frontend and mocker plus
+# the exporter, all in one pod. The mocker emits the engine-native metrics
+# selected by --engine-type; the exporter scrapes them over localhost and
+# re-emits the mapped contract metrics.
+#
+# The test substitutes the $E2E_* variables before creating the pod.
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    app: mss-e2e
+  name: mss-e2e
+spec:
+  restartPolicy: Never
+  volumes:
+  # The frontend and mocker find each other through file-based discovery on
+  # this shared volume, so no Dynamo operator, etcd or NATS is needed.
+  - name: dynamo-kv
+    emptyDir: {}
+  containers:
+  # OpenAI-compatible frontend that routes inference to the mocker.
+  - name: frontend
+    image: $E2E_DYNAMO_IMAGE
+    command:
+    - python3
+    - -m
+    - dynamo.frontend
+    - --http-port=8000
+    - --discovery-backend=file
+    env:
+    - name: DYN_FILE_KV
+      value: /dynamo-kv
+    volumeMounts:
+    - name: dynamo-kv
+      mountPath: /dynamo-kv
+    ports:
+    - name: inference
+      containerPort: 8000
+    readinessProbe:
+      httpGet:
+        path: /health
+        port: 8000
+      initialDelaySeconds: 5
+      periodSeconds: 2
+  # CPU-only simulated engine: fakes inference and emits engine-native metrics
+  # from its system server.
+  - name: engine
+    image: $E2E_DYNAMO_IMAGE
+    command:
+    - python3
+    - -m
+    - dynamo.mocker
+    - --model-path=$E2E_MODEL
+    - --engine-type=$E2E_ENGINE_TYPE
+    - --discovery-backend=file
+    # Slow simulated prefill and decode so a request stays in-flight long
+    # enough for the test to observe a non-zero running gauge.
+    - --speedup-ratio=0.1
+    env:
+    - name: DYN_FILE_KV
+      value: /dynamo-kv
+    - name: DYN_SYSTEM_PORT
+      value: "8081"
+    volumeMounts:
+    - name: dynamo-kv
+      mountPath: /dynamo-kv
+    ports:
+    - name: engine-metrics
+      containerPort: 8081
+    readinessProbe:
+      httpGet:
+        path: /metrics
+        port: 8081
+      initialDelaySeconds: 5
+      periodSeconds: 2
+  # Built by `make image-load` and loaded into the kind cluster.
+  - name: exporter
+    image: $E2E_EXPORTER_IMAGE
+    imagePullPolicy: Never
+    args:
+    - --profile=/catalog/profiles/$E2E_PROFILE.yaml
+    - --engine-host=localhost
+    - --engine-metrics-port=8081
+    - --exporter-metrics-port=9464
+    ports:
+    - name: contract
+      containerPort: 9464
+    readinessProbe:
+      httpGet:
+        path: /metrics
+        port: 9464
+      initialDelaySeconds: 2
+      periodSeconds: 2
